@@ -97,9 +97,47 @@ class EuropeanOptionAnalytics:
         res: Dict[SimpleMetrics, float] = {}
 
         # pricing
+        f = forward
+        k = strike
+        t = time_to_expiry
+        sigma = log_normal_sigma
+        cp = 1.0 if option_type == CallOrPut.CALL else -1.0
 
+        #Black
+        vol_t = sigma * math.sqrt(t)
+        if vol_t == 0:
+            raise ValueError("Zero vol")
+        
+        d1 = (math.log(f / k) +0.5 * sigma * sigma * t) / vol_t
+        d2 = d1 - vol_t
+
+        Nd1 = norm.cdf(cp * d1)
+        Nd2 = norm.cdf(cp * d2)
+        nd1 = norm.pdf(d1)
+
+        #PV
+        pv = cp * (f * Nd1 - k * Nd2)
+        res[SimpleMetrics.PV] = pv
+        
         # risk
+        if not calc_risk:
+            return res
+        
+        delta = cp * Nd1
+        res[SimpleMetrics.DELTA] = delta
 
+        gamma = nd1 / (f*vol_t)
+        res[SimpleMetrics.GAMMA] = gamma
+
+        vega = f * nd1 * math.sqrt(t)
+        res[SimpleMetrics.VEGA] = vega
+
+        theta = -0.5 * f * nd1 * sigma / math.sqrt(t)
+        res[SimpleMetrics.THETA] = theta
+        res[SimpleMetrics.TTE_RISK] = theta
+
+        strike_risk = - cp * norm.cdf(cp*d2)
+        res[SimpleMetrics.STRIKE_RISK] = strike_risk
         return res
 
     @staticmethod
@@ -134,8 +172,43 @@ class EuropeanOptionAnalytics:
 
         # pricing
 
-        # risk
+        f = forward
+        k = strike
+        t = time_to_expiry
+        sigma = normal_sigma
+        cp = 1.0 if option_type == CallOrPut.CALL else -1.0
 
+        denom = sigma*math.sqrt(t)
+        if denom == 0:
+            raise ValueError("Zero denom encountered")
+        
+        x = cp * (f-k)
+        d = x / denom
+
+        Nd = norm.cdf(d)
+        nd = norm.pdf(d)
+
+        pv = cp * (x * Nd + denom *nd)
+        res[SimpleMetrics.PV] = pv
+
+        # risk
+        if not calc_risk:
+            return res
+        delta = cp*Nd
+        res[SimpleMetrics.DELTA] = delta
+
+        gamma = nd/denom
+        res[SimpleMetrics.GAMMA] = gamma
+
+        vega = math.sqrt(t) * nd
+        res[SimpleMetrics.VEGA] = vega
+
+        theta = -0.5 * nd * (x/(t*denom) + denom/t)
+        res[SimpleMetrics.THETA] = theta
+        res[SimpleMetrics.TTE_RISK] = theta
+
+        strike_risk = -delta
+        res[SimpleMetrics.STRIKE_RISK] = strike_risk
         return res
 
     @staticmethod
@@ -163,14 +236,37 @@ class EuropeanOptionAnalytics:
         res: Dict[SimpleMetrics, float] = {}
 
         # 1) compute implied vol
-
+        sigma_imp = EuropeanOptionAnalytics._implied_lognormal_vol_black(pv, forward, strike, time_to_expiry, option_type=option_type, tol=tol)
+        res[SimpleMetrics.IMPLIED_LOG_NORMAL_VOL] = sigma_imp
+        
+        if not calc_risk:
+            return res
         # 2) compute greeks at implied vol
-
+        greeks = EuropeanOptionAnalytics.european_option_log_normal(forward, strike, time_to_expiry, sigma_imp, option_type=option_type, calc_risk=True)
+        vega = greeks[SimpleMetrics.VEGA]
+        delta = greeks[SimpleMetrics.DELTA]
+        theta = greeks[SimpleMetrics.THETA]
+        strike_risk = greeks[SimpleMetrics.STRIKE_RISK]
         # 3) compute sensitivities of implied vol using implicit function theorem
         # G(\sigma_imp(f, k, tte, pv), f, k, tte) = pv, where G is the pricing function
         # For instance, for f risk, we have
         # dG/dsigma * dsigma / df = - dG/df => - dG/df / dG/dsigma
+        if abs(vega) < 1e-12:
+            d_sigma_df = 0.0
+            d_sigma_dt = 0.0
+            d_sigma_dk = 0.0
+        else: 
+            dG_df = delta
+            dG_dt = theta
+            dG_dk = strike_risk
 
+            d_sigma_df = - dG_df / vega
+            d_sigma_dt = - dG_dt / vega
+            d_sigma_dk = - dG_dk / vega
+
+        res[SimpleMetrics.D_LN_VOL_D_FORWARD] = d_sigma_df
+        res[SimpleMetrics.D_LN_VOL_D_TTE] = d_sigma_dt
+        res[SimpleMetrics.D_LN_VOL_D_STRIKE] = d_sigma_dk
         return res
 
     @staticmethod
@@ -198,16 +294,40 @@ class EuropeanOptionAnalytics:
 
         res = {}
 
-        # 1) Compute implied normal vol
-
-        # 2) Compute Greeks at implied vol
-
-        # 3) Compute sensitivities of implied vol
-        # G(\sigma_imp(f, k, tte), f, k, tte) = pv, where G is the pricing function
+        sigma_imp = EuropeanOptionAnalytics._implied_normal_vol_bachelier(pv, forward, strike, time_to_expiry, option_type=option_type, tol=tol)
+        res[SimpleMetrics.IMPLIED_NORMAL_VOL] = sigma_imp
+        
+        if not calc_risk:
+            return res
+        # 2) compute greeks at implied vol
+        greeks = EuropeanOptionAnalytics.european_option_normal(forward, strike, time_to_expiry, sigma_imp, option_type=option_type, calc_risk=True)
+        vega = greeks[SimpleMetrics.VEGA]
+        delta = greeks[SimpleMetrics.DELTA]
+        theta = greeks[SimpleMetrics.THETA]
+        strike_risk = greeks[SimpleMetrics.STRIKE_RISK]
+        # 3) compute sensitivities of implied vol using implicit function theorem
+        # G(\sigma_imp(f, k, tte, pv), f, k, tte) = pv, where G is the pricing function
         # For instance, for f risk, we have
         # dG/dsigma * dsigma / df = - dG/df => - dG/df / dG/dsigma
+        if abs(vega) < 1e-12:
+            d_sigma_df = 0.0
+            d_sigma_dt = 0.0
+            d_sigma_dk = 0.0
+        else: 
+            dG_df = delta
+            dG_dt = theta
+            dG_dk = strike_risk
 
+            d_sigma_df = - dG_df / vega
+            d_sigma_dt = - dG_dt / vega
+            d_sigma_dk = - dG_dk / vega
+
+        res[SimpleMetrics.D_N_VOL_D_FORWARD] = d_sigma_df
+        res[SimpleMetrics.D_N_VOL_D_TTE] = d_sigma_dt
+        res[SimpleMetrics.D_N_VOL_D_STRIKE] = d_sigma_dk
         return res
+
+        
 
     @staticmethod
     def lognormal_vol_to_normal_vol(
@@ -235,13 +355,40 @@ class EuropeanOptionAnalytics:
 
         option_type = CallOrPut.PUT if forward > strike else CallOrPut.CALL
 
+        f = forward + shift
+        k = strike + shift
         # 1) black price (BS'76)
         # V = BS(f, k, tte, log_normal_sigma)
-
+        black_res = EuropeanOptionAnalytics.european_option_log_normal(f, k, time_to_expiry, log_normal_sigma, option_type=option_type, calc_risk=True)
+        pv = black_res[SimpleMetrics.PV]
         # 2) implied normal vol (Bachelier)
         # nv = Imp(f, k, tte, V)
         # notice dnv/dV = 1 / vega
+        normal_res = EuropeanOptionAnalytics.implied_normal_vol_sensitivities(
+            pv, f, k, time_to_expiry, option_type=option_type, calc_risk=True,
+            tol=tol
+        )
+        normal_sigma = normal_res[SimpleMetrics.IMPLIED_NORMAL_VOL]
+        res[SimpleMetrics.IMPLIED_NORMAL_VOL] = normal_sigma
 
+        if not calc_risk:
+            return res
+        
+        bachelier_greeks = EuropeanOptionAnalytics.european_option_normal(f, k, time_to_expiry, normal_sigma, option_type= option_type, calc_risk=True)
+        vega_n = bachelier_greeks[SimpleMetrics.VEGA]
+
+        if abs(vega_n) < 1e-12:
+            dnv_dV = 0.0
+        else: 
+            dnv_dV = 1.0 / vega_n
+
+        vega_black = black_res[SimpleMetrics.VEGA]
+        dnv_d_ln_vol = dnv_dV * vega_black
+
+        res[SimpleMetrics.D_N_VOL_D_LN_VOL] = dnv_d_ln_vol
+        res[SimpleMetrics.D_N_VOL_D_FORWARD] = normal_res[SimpleMetrics.D_N_VOL_D_FORWARD]
+        res[SimpleMetrics.D_N_VOL_D_STRIKE] = normal_res[SimpleMetrics.D_N_VOL_D_STRIKE]
+        res[SimpleMetrics.D_N_VOL_D_TTE] = normal_res[SimpleMetrics.D_N_VOL_D_TTE]
         return res
 
     @staticmethod
@@ -270,14 +417,40 @@ class EuropeanOptionAnalytics:
 
         option_type = CallOrPut.PUT if forward > strike else CallOrPut.CALL
 
-        # 1) bachelier
-        # V = Bachelier(f, k, tte, normal_sigma)
+        f = forward + shift
+        k = strike + shift
+        # 1) black price (BS'76)
+        # V = BS(f, k, tte, log_normal_sigma)
+        bach_res = EuropeanOptionAnalytics.european_option_normal(f, k, time_to_expiry, normal_sigma, option_type=option_type, calc_risk=True)
+        pv = bach_res[SimpleMetrics.PV]
+        # 2) implied normal vol (Bachelier)
+        # nv = Imp(f, k, tte, V)
+        # notice dnv/dV = 1 / vega
+        ln_res = EuropeanOptionAnalytics.implied_lognormal_vol_sensitivities(
+            pv, f, k, time_to_expiry, option_type=option_type, calc_risk=True,
+            tol=tol
+        )
+        ln_sigma = ln_res[SimpleMetrics.IMPLIED_LOG_NORMAL_VOL]
+        res[SimpleMetrics.IMPLIED_LOG_NORMAL_VOL] = ln_sigma
 
-        # 2) implied log normal vol (BS'76)
-        # ln_nv = Imp(f, k, tte, V)
-        # notice dln_nv/dV = 1 / vega
+        if not calc_risk:
+            return res
+        
+        black_greeks = EuropeanOptionAnalytics.european_option_log_normal(f, k, time_to_expiry, ln_sigma, option_type= option_type, calc_risk=True)
+        vega_black = black_greeks[SimpleMetrics.VEGA]
 
-        # risk
+        if abs(vega_black) < 1e-12:
+            dlnvol_dV = 0.0
+        else: 
+            dlnvol_dV = 1.0 / vega_black
+
+        vega_n = bach_res[SimpleMetrics.VEGA]
+        dlnvol_d_n_vol = dlnvol_dV * vega_n
+
+        res[SimpleMetrics.D_LN_VOL_D_N_VOL] = dlnvol_d_n_vol
+        res[SimpleMetrics.D_LN_VOL_D_FORWARD] = ln_res[SimpleMetrics.D_LN_VOL_D_FORWARD]
+        res[SimpleMetrics.D_LN_VOL_D_STRIKE] = ln_res[SimpleMetrics.D_LN_VOL_D_STRIKE]
+        res[SimpleMetrics.D_LN_VOL_D_TTE] = ln_res[SimpleMetrics.D_LN_VOL_D_TTE]
 
         return res
 
@@ -303,6 +476,58 @@ class EuropeanOptionAnalytics:
         Return "sigma" implied lognormal volatility
         """
 
+        if time_to_expiry <=0:
+            raise ValueError("Time to expiry must be positive")
+        
+        if option_type == CallOrPut.CALL:
+            if pv <0 or pv > forward:
+                raise ValueError("Outside bounds")
+        elif option_type == CallOrPut.PUT:
+            if pv < 0 or pv > strike:
+                raise ValueError("Outside bounds")
+        sigma = EuropeanOptionAnalytics._initial_log_normal_implied_vol_guess(forward, time_to_expiry, pv)
+        sigma = max(vol_min + 1e-8, min(sigma, vol_max - 1e-8 ))
+
+        f = forward
+        k = strike
+        t = time_to_expiry
+        cp = option_type
+        def price_and_vega(s):
+            res = EuropeanOptionAnalytics.european_option_log_normal(f, k, t, s, option_type=cp, calc_risk=True)
+            return res[SimpleMetrics.PV], res[SimpleMetrics.VEGA]
+        
+        pv_low, _ = price_and_vega(max(vol_min + 1e-8, 1e-8))
+        pv_high, _ = price_and_vega(vol_max)
+
+        if (pv < pv_low and option_type == CallOrPut.CALL) or (pv > pv_high and option_type == CallOrPut.PUT):
+            pass
+
+        a = vol_min + 1e-8
+        b = vol_max
+
+        for _ in range(max_iter):
+            pv_sigma, vega_sigma = price_and_vega(sigma)
+            diff = pv_sigma - pv 
+            if abs(diff) < tol:
+                return sigma
+            if vega_sigma > 1e-12:
+                sigma_new = sigma - diff/vega_sigma
+            else:
+                sigma_new = None
+
+            if sigma_new is None or sigma_new <= a or sigma_new >= b:
+                if diff > 0:
+                    b = sigma
+                else:
+                    a = sigma
+                sigma = 0.5 * (a+b)
+            else:
+                sigma = sigma_new
+            sigma = max(a, min(sigma, b))
+
+        return sigma
+        
+
     @staticmethod
     def _implied_normal_vol_bachelier(
         pv: float,
@@ -322,6 +547,51 @@ class EuropeanOptionAnalytics:
 
         Return "sigma" implied lognormal volatility
         """
+
+        if time_to_expiry <= 0:
+            raise ValueError("T should be positive")
+        if pv < -1e-12 :
+            raise ValueError("PV must be non-negative")
+        pv = max(pv, 0.0)
+        sigma = EuropeanOptionAnalytics._initial_normal_implied_vol_guess(time_to_expiry, pv)
+        sigma = max(vol_min + 1e-8, min(sigma, vol_max-1e-8))
+
+        f = forward
+        k = strike
+        t = time_to_expiry
+        cp = option_type
+        
+        def price_and_vega(s):
+            res = EuropeanOptionAnalytics.european_option_normal(
+                f, k, t, s, option_type=cp, calc_risk=True
+            )
+            return res[SimpleMetrics.PV], res[SimpleMetrics.VEGA]
+        a = vol_min
+        b = vol_max
+
+        for _ in range(max_iter):
+            pv_sigma, vega_sigma = price_and_vega(sigma)
+            diff = pv_sigma - pv
+
+            if abs(diff) < tol:
+                return sigma
+            
+            if vega_sigma > 1e-12:
+                sigma_new = sigma - diff / vega_sigma
+            else:
+                sigma_new = None
+
+            if sigma_new is None or sigma_new <=a or sigma_new >= b:
+                if diff > 0:
+                    b= sigma
+                else:
+                    a = sigma
+                sigma = 0.5 * (a+b)
+            else:
+                sigma = sigma_new
+                sigma = max(a, min(sigma, b))
+
+        return sigma
 
     @staticmethod
     def _initial_log_normal_implied_vol_guess(forward: float, time_to_expiry: float, pv: float):
